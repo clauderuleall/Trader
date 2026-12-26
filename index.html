@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Practice Trader">
+<title>Practice Trader Pro</title>
+<style>
+:root{--bg:#f8faff;--ink:#16233b;--line:#cbd8ee;--accent:#2348b8;--on:#fff}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101624;--ink:#e6ecf7;--line:#2b3957;--accent:#9bb3ff;--on:#101624}}
+body{margin:0 auto;max-width:36rem;padding:1rem;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+#form{display:grid;grid-template-columns:1fr 1fr;gap:.6rem}
+label{display:flex;flex-direction:column;justify-content:flex-end;font-size:.85rem}
+input,select,button{font:inherit;font-size:1rem;box-sizing:border-box;width:100%;padding:.5rem;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)}
+button{margin-top:.6rem;background:var(--accent);color:var(--on);font-weight:700}
+svg{width:100%;border:1px solid var(--line);margin-top:.8rem}
+.out{white-space:pre-line}
+</style>
+</head>
+<body>
+<h1>Practice Trader Pro</h1>
+<p>Real prices, pretend money. It can’t place real trades.</p>
+<div id="form"></div>
+<p>Leverage multiplies losses too. At 10×, a move of about 10% against you loses that whole trade.</p>
+<button id="test">Test on real past prices</button>
+<button id="best">Find the best settings</button>
+<svg id="chart" viewBox="0 0 300 100" role="img" aria-label="Your pretend money over time"></svg>
+<p class="out" id="out" aria-live="polite"></p>
+<h2>Live practice</h2>
+<p class="out" id="live"></p>
+<button id="go"></button>
+<script>
+const $=id=>document.getElementById(id);
+if(!/iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent)){document.body.textContent='This app only works on Apple devices.';throw new Error('Not an Apple device')}
+const gbp=v=>'£'+v.toFixed(2);
+// id, label, default, then either choices or min and max
+const FIELDS=[
+['coin','Coin','BTC-GBP',[['BTC-GBP','Bitcoin'],['ETH-GBP','Ethereum'],['SOL-GBP','Solana']]],
+['gran','Candle length',3600,[[60,'1 minute'],[300,'5 minutes'],[3600,'1 hour'],[21600,'6 hours'],[86400,'1 day']]],
+['start','Starting money (£)',100,1,1000000],
+['size','Money per trade (%)',100,1,100],
+['lev','Leverage (1 to 10×)',1,1,10],
+['short','Short selling',0,[[0,'Off'],[1,'On']]],
+['fast','Fast average',9,2,50],
+['slow','Slow average',30,5,100],
+['ema','Average type',0,[[0,'Simple'],[1,'Exponential']]],
+['rsi','Highest RSI to buy at',70,1,100],
+['stop','Stop-loss % (0 is off)',5,0,90],
+['take','Take-profit % (0 is off)',10,0,500],
+['trail','Trailing stop % (0 is off)',0,0,90],
+['fee','Fee % per trade',0.6,0,5],
+['slip','Slippage %',0.1,0,5],
+['borrow','Borrowing cost % a day',0.05,0,5]];
+let saved={};try{saved=JSON.parse(localStorage.getItem('trader-pro'))||{}}catch(e){}
+let live=saved.live||null;
+$('form').innerHTML=FIELDS.map(([id,name,,a])=>`<label>${name}${Array.isArray(a)?`<select id="${id}">${a.map(([v,t])=>`<option value="${v}">${t}</option>`).join('')}</select>`:`<input id="${id}" type="number" inputmode="decimal" step="any">`}</label>`).join('');
+FIELDS.forEach(([id,,def])=>$(id).value=saved.form?.[id]??def);
+
+function settings(){
+  const cfg={};
+  FIELDS.forEach(([id,,def,a,max])=>{
+    let v=$(id).value;
+    if(id!=='coin'){v=v===''?def:Number(v);if(!Array.isArray(a))v=Math.min(max,Math.max(a,v))}
+    if(id==='fast'||id==='slow')v=Math.round(v);
+    cfg[id]=$(id).value=v;
+  });
+  return cfg;
+}
+function keep(){
+  const form={};FIELDS.forEach(([id])=>form[id]=$(id).value);
+  try{localStorage.setItem('trader-pro',JSON.stringify({form,live}))}catch(e){}
+}
+async function load(cfg,pages){
+  const all=new Map(),now=Math.floor(Date.now()/1000),span=299*cfg.gran,iso=t=>new Date(t*1000).toISOString();
+  for(let n=0;n<pages;n++){
+    const r=await fetch(`https://api.exchange.coinbase.com/products/${cfg.coin}/candles?granularity=${cfg.gran}&start=${iso(now-(n+1)*span)}&end=${iso(now-n*span)}`);
+    if(!r.ok)throw new Error(r.status);
+    for(const [t,l,h,o,c] of await r.json())all.set(t,{t,l,h,o,c});
+  }
+  return [...all.values()].sort((a,b)=>a.t-b.t);
+}
+const closed=(c,gran)=>c.filter(k=>k.t+gran<=Date.now()/1000);
+function averages(c,n,ema){let sum=0,e=c[0].c;return c.map((k,i)=>{sum+=k.c-(i>=n?c[i-n].c:0);e+=(k.c-e)*2/(n+1);return ema?e:sum/Math.min(i+1,n)})}
+function rsiList(c){let up=0,down=0;return c.map((k,i)=>{const m=i?k.c-c[i-1].c:0;up+=(Math.max(m,0)-up)/14;down+=(Math.max(-m,0)-down)/14;return down?100-100/(1+up/down):100})}
+const prep=(c,cfg)=>({c,f:averages(c,cfg.fast,cfg.ema),s:averages(c,cfg.slow,cfg.ema),r:rsiList(c)});
+const fresh=cfg=>({cash:cfg.start,pos:null,trades:0,wins:0,liq:0,costs:0,peak:cfg.start,dd:0});
+const equity=(st,price)=>st.cash+(st.pos?Math.max(st.pos.dir*st.pos.units*(price-st.pos.entry),-st.pos.margin):0);
+function open(st,cfg,dir,price){
+  const entry=price*(1+dir*cfg.slip/100),margin=st.cash*cfg.size/100/(1+cfg.lev*cfg.fee/100),fee=margin*cfg.lev*cfg.fee/100;
+  st.cash-=fee;st.costs+=fee;
+  st.pos={dir,entry,margin,units:margin*cfg.lev/entry,best:entry,cost:fee};
+}
+function shut(st,cfg,price,liq){
+  const p=st.pos,exit=price*(1-p.dir*cfg.slip/100),fee=liq?0:p.units*exit*cfg.fee/100;
+  const gain=liq?-p.margin:Math.max(p.dir*p.units*(exit-p.entry),-p.margin);
+  st.cash=Math.max(0,st.cash+gain-fee);st.costs+=fee;st.trades++;
+  if(gain>fee+p.cost)st.wins++;
+  if(liq)st.liq++;
+  st.pos=null;
+}
+function step(st,cfg,d,i){
+  const k=d.c[i],p=st.pos;
+  if(p){
+    const dir=p.dir,bad=dir>0?k.l:k.h,good=dir>0?k.h:k.l,target=p.entry*(1+dir*cfg.take/100);
+    let level=p.entry*(1-dir*(1/cfg.lev-.005)),liq=true;
+    for(const [pct,from] of [[cfg.stop,p.entry],[cfg.trail,p.best]]){
+      const x=from*(1-dir*pct/100);
+      if(pct&&dir*(x-level)>0){level=x;liq=false}
+    }
+    if(dir*(bad-level)<=0)shut(st,cfg,dir>0?Math.min(level,k.o):Math.max(level,k.o),liq);
+    else if(cfg.take&&dir*(good-target)>=0)shut(st,cfg,target);
+    else{
+      const cost=Math.max(p.units*p.entry-(dir>0?p.margin:0),0)*cfg.borrow/100*cfg.gran/86400;
+      st.cash-=cost;st.costs+=cost;p.cost+=cost;
+      p.best=dir>0?Math.max(p.best,good):Math.min(p.best,good);
+    }
+  }
+  const up=d.f[i]>d.s[i];
+  if(up!==(d.f[i-1]>d.s[i-1])){
+    if(st.pos&&(st.pos.dir>0)!==up)shut(st,cfg,k.c);
+    if(!st.pos&&st.cash>1){
+      if(up&&d.r[i]<=cfg.rsi)open(st,cfg,1,k.c);
+      else if(!up&&cfg.short&&d.r[i]>=100-cfg.rsi)open(st,cfg,-1,k.c);
+    }
+  }
+  const now=equity(st,k.c);
+  st.peak=Math.max(st.peak,now);st.dd=Math.max(st.dd,1-now/st.peak);
+  return now;
+}
+function test(c,cfg,from,to){
+  const d=prep(c,cfg),st=fresh(cfg),line=[];
+  for(let i=from;i<to;i++)line.push(step(st,cfg,d,i));
+  return {st,line,end:line[line.length-1]};
+}
+function draw(line){
+  const lo=Math.min(...line),range=Math.max(...line)-lo||1;
+  $('chart').innerHTML=`<polyline fill="none" stroke="currentColor" points="${line.map((v,i)=>i*300/(line.length-1)+','+(95-(v-lo)/range*90)).join(' ')}"/>`;
+}
+const summary=r=>`You’d end with ${gbp(r.end)}\nTrades: ${r.st.trades}, of which ${r.st.wins} made money\nLiquidations: ${r.st.liq}\nBiggest fall: ${Math.round(r.st.dd*100)}%\nFees and borrowing: ${gbp(r.st.costs)}`;
+async function history(cfg){
+  $('out').textContent='Loading real prices…';
+  const c=closed(await load(cfg,4),cfg.gran);
+  if(c.length<200)throw new Error('Not enough prices');
+  return c;
+}
+const guard=job=>async()=>{try{await job()}catch(e){$('out').textContent='Couldn’t load prices. Check your internet and try again.'}};
+$('test').onclick=guard(async()=>{
+  const cfg=settings(),c=await history(cfg),r=test(c,cfg,101,c.length);
+  draw(r.line);
+  $('out').textContent=`Tested on ${((c.length-101)*cfg.gran/86400).toFixed(1)} days of real prices.\n${summary(r)}\nJust buying and holding: ${gbp(cfg.start*c[c.length-1].c/c[101].c*(1-cfg.fee/100))}`;
+  keep();
+});
+$('best').onclick=guard(async()=>{
+  const cfg=settings(),c=await history(cfg),mid=Math.floor((101+c.length)/2);
+  let top;
+  for(const fast of [5,9,12,20])for(const slow of [21,30,50,100])for(const stop of [2,5,10])for(const take of [0,10,20])for(const lev of [1,2,5,10]){
+    const x={...cfg,fast,slow,stop,take,lev},end=test(c,x,101,mid).end;
+    if(!top||end>top.end)top={end,x};
+  }
+  FIELDS.forEach(([id])=>$(id).value=top.x[id]);
+  const r=test(c,top.x,mid,c.length);draw(r.line);
+  $('out').textContent=`Best on the older half: ${gbp(top.end)}\n\nSame settings on the newer half, which the search never saw:\n${summary(r)}`;
+  keep();
+});
+function showLive(note=''){
+  $('go').textContent=live?'Stop live practice':'Start live practice';
+  $('live').textContent=!live?'Not running. It starts with your settings from above.':
+    `Your pretend money: ${gbp(equity(live.st,live.price))}\n${live.st.pos?(live.st.pos.dir>0?'Holding':'Shorting'):'Waiting for a signal'}. Trades: ${live.st.trades}. Liquidations: ${live.st.liq}\n${live.cfg.coin} price: ${gbp(live.price)}${note}`;
+}
+async function tick(){
+  const L=live;if(!L)return;
+  try{
+    const all=await load(L.cfg,1);if(L!==live)return;
+    const c=closed(all,L.cfg.gran),d=prep(c,L.cfg);
+    if(!L.t)L.t=c[c.length-1].t;
+    c.forEach((k,i)=>{if(i&&k.t>L.t){step(L.st,L.cfg,d,i);L.t=k.t}});
+    L.price=all[all.length-1].c;
+    keep();showLive(`\nChecked at ${new Date().toLocaleTimeString('en-GB')}`);
+  }catch(e){showLive('\nCouldn’t get the price. Trying again soon.')}
+}
+$('go').onclick=()=>{
+  if(live){live=null;keep();showLive();return}
+  const cfg=settings();
+  live={cfg,st:fresh(cfg),t:0,price:0};
+  showLive();keep();tick();
+};
+$('form').onchange=keep;
+setInterval(tick,60000);
+showLive();tick();
+</script>
+</body>
+</html>
