@@ -28,7 +28,7 @@ svg{width:100%;border:1px solid var(--line);margin-top:.8rem}
 <svg id="chart" viewBox="0 0 300 100" role="img" aria-label="Your pretend money over time"></svg>
 <p class="out" id="out" aria-live="polite"></p>
 <h2>Live practice</h2>
-<p class="out" id="live"></p>
+<div class="out" id="live"></div>
 <button id="go"></button>
 <script>
 const $=id=>document.getElementById(id);
@@ -53,7 +53,10 @@ const FIELDS=[
 ['slip','Slippage %',0.1,0,5],
 ['borrow','Borrowing cost % a day',0.05,0,5]];
 let saved={};try{saved=JSON.parse(localStorage.getItem('trader-pro'))||{}}catch(e){}
-let live=saved.live||null;
+let bots=saved.bots||{};
+if(saved.live)bots[saved.live.cfg.coin]={...saved.live,st:{...saved.live.st,log:[]}};
+const px=v=>'£'+(v<1?v.toPrecision(4):v.toFixed(2));
+function note(st,text){if(st.log){st.log.unshift(new Date(st.now*1000).toLocaleString('en-GB',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})+': '+text);st.log.length=Math.min(st.log.length,10)}}
 $('form').innerHTML=FIELDS.map(([id,name,,a])=>`<label>${name}${Array.isArray(a)?`<select id="${id}">${a.map(([v,t])=>`<option value="${v}">${t}</option>`).join('')}</select>`:`<input id="${id}" type="number" inputmode="decimal" step="any">`}</label>`).join('');
 FIELDS.forEach(([id,,def])=>$(id).value=saved.form?.[id]??def);
 
@@ -69,11 +72,12 @@ function settings(){
 }
 function keep(){
   const form={};FIELDS.forEach(([id])=>form[id]=$(id).value);
-  try{localStorage.setItem('trader-pro',JSON.stringify({form,live}))}catch(e){}
+  try{localStorage.setItem('trader-pro',JSON.stringify({form,bots}))}catch(e){}
 }
 async function load(cfg,pages){
   const all=new Map(),now=Math.floor(Date.now()/1000),span=299*cfg.gran,iso=t=>new Date(t*1000).toISOString();
   for(let n=0;n<pages;n++){
+    if(n)await new Promise(done=>setTimeout(done,150));
     const r=await fetch(`https://api.exchange.coinbase.com/products/${cfg.coin}/candles?granularity=${cfg.gran}&start=${iso(now-(n+1)*span)}&end=${iso(now-n*span)}`);
     if(!r.ok)throw new Error(r.status);
     for(const [t,l,h,o,c] of await r.json())all.set(t,{t,l,h,o,c});
@@ -90,6 +94,7 @@ function open(st,cfg,dir,price){
   const entry=price*(1+dir*cfg.slip/100),margin=st.cash*cfg.size/100/(1+cfg.lev*cfg.fee/100),fee=margin*cfg.lev*cfg.fee/100;
   st.cash-=fee;st.costs+=fee;
   st.pos={dir,entry,margin,units:margin*cfg.lev/entry,best:entry,cost:fee};
+  note(st,`${dir>0?'Bought':'Shorted'} at ${px(entry)}`);
 }
 function shut(st,cfg,price,liq){
   const p=st.pos,exit=price*(1-p.dir*cfg.slip/100),fee=liq?0:p.units*exit*cfg.fee/100;
@@ -98,9 +103,11 @@ function shut(st,cfg,price,liq){
   if(gain>fee+p.cost)st.wins++;
   if(liq)st.liq++;
   st.pos=null;
+  note(st,`${liq?'Liquidated':'Closed'} at ${px(exit)}, ${gain-fee-p.cost<0?'lost':'gained'} ${gbp(Math.abs(gain-fee-p.cost))}`);
 }
 function step(st,cfg,d,i){
   const k=d.c[i],p=st.pos;
+  st.now=k.t+cfg.gran;
   if(p){
     const dir=p.dir,bad=dir>0?k.l:k.h,good=dir>0?k.h:k.l,target=p.entry*(1+dir*cfg.take/100);
     let level=p.entry*(1-dir*(1/cfg.lev-.005)),liq=true;
@@ -163,30 +170,57 @@ $('best').onclick=guard(async()=>{
   $('out').textContent=`Best on the older half: ${gbp(top.end)}\n\nSame settings on the newer half, which the search never saw:\n${summary(r)}`;
   keep();
 });
-function showLive(note=''){
-  $('go').textContent=live?'Stop live practice':'Start live practice';
-  $('live').textContent=!live?'Not running. It starts with your settings from above.':
-    `Your pretend money: ${gbp(equity(live.st,live.price))}\n${live.st.pos?(live.st.pos.dir>0?'Holding':'Shorting'):'Waiting for a signal'}. Trades: ${live.st.trades}. Liquidations: ${live.st.liq}\n${live.cfg.coin} price: ${gbp(live.price)}${note}`;
+let busy=false;
+function spark(v,entry){
+  const lo=Math.min(...v,entry||Infinity),range=Math.max(...v,entry||0)-lo||1,y=p=>55-(p-lo)/range*50;
+  return `<svg viewBox="0 0 300 60"><polyline fill="none" stroke="currentColor" points="${v.map((p,i)=>i*300/(v.length-1)+','+y(p)).join(' ')}"/>${entry?`<line x1="0" x2="300" y1="${y(entry)}" y2="${y(entry)}" stroke="currentColor" stroke-dasharray="4"/>`:''}</svg>`;
+}
+function showLive(){
+  const coin=$('coin').value;
+  $('go').textContent=(bots[coin]?'Stop the bot on ':'Start a bot on ')+coin;
+  $('live').innerHTML=Object.entries(bots).map(([id,{cfg,st,price,line,up,err,at}])=>{
+    const p=st.pos,left=Math.ceil(cfg.gran-Date.now()/1000%cfg.gran);
+    const doing=!price?'Loading…':p?`${p.dir>0?'Holding':'Shorting'} from ${px(p.entry)}, ${p.dir*(price-p.entry)<0?'down':'up'} ${gbp(Math.abs(p.units*(price-p.entry)))}`:`Waiting. Fast average is ${up?'above':'below'} slow, and it acts when they cross`;
+    return `<p><b>${id}: ${gbp(price?equity(st,price):st.cash)}</b> from ${gbp(cfg.start)}
+Price: ${price?px(price):'…'}
+${doing}
+Next decision in ${Math.floor(left/60)}m ${left%60}s${err?'\nCouldn’t get prices. Trying again.':at?'\nUpdated '+new Date(at).toLocaleTimeString('en-GB'):''}</p>${line?spark(line,p?.entry):''}<p>${st.log.join('\n')||'No trades yet.'}</p>`;
+  }).join('')||'No bots running. Each one uses the settings you have when you start it.';
 }
 async function tick(){
-  const L=live;if(!L)return;
-  try{
-    const all=await load(L.cfg,1);if(L!==live)return;
-    const c=closed(all,L.cfg.gran),d=prep(c,L.cfg);
-    if(!L.t)L.t=c[c.length-1].t;
-    c.forEach((k,i)=>{if(i&&k.t>L.t){step(L.st,L.cfg,d,i);L.t=k.t}});
-    L.price=all[all.length-1].c;
-    keep();showLive(`\nChecked at ${new Date().toLocaleTimeString('en-GB')}`);
-  }catch(e){showLive('\nCouldn’t get the price. Trying again soon.')}
+  if(busy)return;busy=true;
+  for(const [id,B] of Object.entries(bots)){
+    try{
+      const {cfg,st}=B,gap=B.t?Date.now()/1000-B.t:0;
+      const all=await load(cfg,Math.min(40,Math.ceil((gap/cfg.gran+110)/299)));
+      if(bots[id]!==B)continue;
+      const c=closed(all,cfg.gran),d=prep(c,cfg);
+      B.t||=c[c.length-1].t;
+      c.forEach((k,i)=>{if(i&&k.t>B.t){step(st,cfg,d,i);B.t=k.t}});
+      B.price=all[all.length-1].c;B.line=all.slice(-60).map(k=>k.c);
+      B.up=d.f[c.length-1]>d.s[c.length-1];B.at=Date.now();B.err=false;
+    }catch(e){B.err=true}
+  }
+  busy=false;keep();showLive();
 }
 $('go').onclick=()=>{
-  if(live){live=null;keep();showLive();return}
   const cfg=settings();
-  live={cfg,st:fresh(cfg),t:0,price:0};
-  showLive();keep();tick();
+  if(bots[cfg.coin])delete bots[cfg.coin];
+  else bots[cfg.coin]={cfg,st:{...fresh(cfg),log:[]},t:0,price:0};
+  keep();showLive();tick();
 };
-$('form').onchange=keep;
-setInterval(tick,60000);
+$('form').onchange=()=>{keep();showLive()};
+fetch('https://api.exchange.coinbase.com/products').then(r=>r.json()).then(list=>{
+  const ids=list.filter(p=>p.quote_currency==='GBP'&&p.status==='online').map(p=>p.id).sort();
+  if(!ids.length)return;
+  const pick=$('coin').value||saved.form?.coin;
+  $('coin').replaceChildren(...ids.map(id=>new Option(id)));
+  $('coin').value=ids.includes(pick)?pick:'BTC-GBP';
+  showLive();
+}).catch(()=>{});
+setInterval(tick,10000);
+setInterval(showLive,1000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick()});
 showLive();tick();
 </script>
 </body>
